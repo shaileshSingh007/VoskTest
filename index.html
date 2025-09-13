@@ -1,0 +1,239 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Vosk Read-Check Demo (Fixed FS error)</title>
+  <script src="https://cdn.jsdelivr.net/npm/vosk-browser@0.0.8/dist/vosk.js"></script>
+  <style>
+    body { font-family: system-ui, -apple-system, Roboto, "Segoe UI", Arial; padding: 20px; }
+    #controls { margin-bottom: 12px; }
+    button { padding: 8px 12px; margin-right:8px; }
+    #status { display:inline-block; margin-left:8px; color:#666; }
+    #para { line-height:1.8; font-size:20px; max-width:900px; }
+    .word { padding:2px 4px; border-radius:4px; transition: background-color .12s, color .12s; }
+    .pending { color: #888; background:#f7f7f7; }
+    .correct { color: #0a7; background: rgba(10,120,60,0.06); }
+    .wrong { color: #c00; background: rgba(200,0,0,0.04); }
+    .confirmed { box-shadow: inset 0 -2px 0 rgba(0,0,0,0.05); }
+  </style>
+</head>
+<body>
+  <h2>Read & Check Demo — Vosk (Fixed FS error handling)</h2>
+  <div id="controls">
+    <button id="startBtn">Start</button>
+    <button id="stopBtn" disabled>Stop</button>
+    <span id="status">Model not loaded</span>
+  </div>
+
+  <div id="para">
+    I’m going to read this paragraph quickly so the system can check each word in realtime.
+    Try reading at your fastest comfortable speed and watch the words light up green or red.
+  </div>
+
+<script>
+(async function () {
+  const MODEL_URL = 'models/vosk-model-small-en-us-0.15.tar.gz';
+  const TARGET_SAMPLE_RATE = 16000;
+  const USE_AUDIOWORKLET = !!(window.AudioWorkletNode && AudioWorkletNode.prototype);
+
+  const startBtn = document.getElementById('startBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const statusEl = document.getElementById('status');
+  const paraEl = document.getElementById('para');
+
+  // normalize & split paragraph into word spans
+  function normalizeWord(w) {
+    return w.toLowerCase().replace(/^[^a-z0-9']+|[^a-z0-9']+$/gi, '');
+  }
+  const rawText = paraEl.innerText.trim();
+  const words = rawText.split(/\s+/).map(w => w.trim());
+  paraEl.innerHTML = '';
+  words.forEach((w, i) => {
+    const span = document.createElement('span');
+    span.className = 'word pending';
+    span.dataset.index = i;
+    span.textContent = w + (i === words.length - 1 ? '' : ' ');
+    paraEl.appendChild(span);
+  });
+
+  function markWord(i, cls) {
+    const s = paraEl.querySelector('.word[data-index="'+i+'"]');
+    if (!s) return;
+    s.classList.remove('pending','correct','wrong','confirmed');
+    s.classList.add(cls);
+  }
+
+  function levenshtein(a,b){
+    if(a===b) return 0;
+    const al=a.length, bl=b.length;
+    if(al===0) return bl; if(bl===0) return al;
+    const v0 = new Array(bl+1), v1 = new Array(bl+1);
+    for(let j=0;j<=bl;j++) v0[j]=j;
+    for(let i=0;i<al;i++){
+      v1[0]=i+1;
+      for(let j=0;j<bl;j++){
+        const cost = a[i]===b[j]?0:1;
+        v1[j+1] = Math.min(v1[j]+1, v0[j+1]+1, v0[j]+cost);
+      }
+      for(let j=0;j<=bl;j++) v0[j]=v1[j];
+    }
+    return v1[bl];
+  }
+
+  let model = null, recognizer = null, audioCtx = null, micStream = null, workletNode = null;
+  let listening = false;
+  let expectedIndex = 0;
+
+  const workletSrc = `
+    class MicProcessor extends AudioWorkletProcessor {
+      process (inputs) {
+        const input = inputs[0];
+        if (input && input[0]) {
+          const buffer = new Float32Array(input[0].slice(0));
+          this.port.postMessage(buffer, [buffer.buffer]);
+        }
+        return true;
+      }
+    }
+    registerProcessor('mic-processor', MicProcessor);
+  `;
+
+  function onPartial(msg) {
+    const partial = msg?.result?.partial?.trim();
+    if (!partial) return;
+    const tokens = partial.split(/\s+/).map(t => normalizeWord(t)).filter(Boolean);
+    let p = expectedIndex;
+    tokens.forEach(tok => {
+      if (p >= words.length) return;
+      const expectedNorm = normalizeWord(words[p]);
+      if (!expectedNorm) { p++; return; }
+      if (tok === expectedNorm || levenshtein(tok, expectedNorm) <= 1) {
+        markWord(p, 'correct');
+      } else {
+        markWord(p, 'wrong');
+      }
+      p++;
+    });
+  }
+
+  function onFinal(msg) {
+    const arr = msg?.result?.result;
+    if (!arr) return;
+    let p = expectedIndex;
+    arr.forEach(item => {
+      const recWord = normalizeWord(item.word || '');
+      while(p < words.length && !normalizeWord(words[p])) p++;
+      if (p >= words.length) return;
+      const expectedNorm = normalizeWord(words[p]);
+      if (recWord === expectedNorm || levenshtein(recWord, expectedNorm) <= 1) {
+        markWord(p, 'correct');
+      } else {
+        markWord(p, 'wrong');
+      }
+      const span = paraEl.querySelector('.word[data-index="'+p+'"]');
+      if (span) span.classList.add('confirmed');
+      p++;
+    });
+    expectedIndex = p;
+  }
+
+  async function startListening() {
+    if (listening) return;
+    statusEl.textContent = 'Loading model...';
+    try {
+      model = await Vosk.createModel(MODEL_URL);
+      await model.ready;  // wait for readiness
+    } catch (err) {
+      console.error("Error loading Vosk model:", err);
+      statusEl.textContent = "Error: model load failed — check model path / server / CORS";
+      return;
+    }
+    statusEl.textContent = 'Model loaded';
+
+    try {
+      // recognizer
+      recognizer = new model.KaldiRecognizer(TARGET_SAMPLE_RATE);
+      recognizer.on('partialresult', onPartial);
+      recognizer.on('result', onFinal);
+      // get mic
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          channelCount: 1
+        },
+        video: false
+      });
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+
+      if (USE_AUDIOWORKLET) {
+        const blob = new Blob([workletSrc], { type: 'application/javascript' });
+        const url = URL.createObjectURL(blob);
+        await audioCtx.audioWorklet.addModule(url);
+        workletNode = new AudioWorkletNode(audioCtx, 'mic-processor');
+
+        const source = audioCtx.createMediaStreamSource(micStream);
+        source.connect(workletNode);
+        workletNode.port.onmessage = (ev) => {
+          const floatChunk = ev.data;
+          try {
+            recognizer.acceptWaveformFloat(floatChunk, audioCtx.sampleRate);
+          } catch(e) {
+            console.error("Error in acceptWaveformFloat:", e);
+          }
+        };
+      } else {
+        const source = audioCtx.createMediaStreamSource(micStream);
+        const bufferSize = 1024;
+        const sp = audioCtx.createScriptProcessor(bufferSize, 1, 1);
+        source.connect(sp);
+        sp.connect(audioCtx.destination);
+        sp.onaudioprocess = (evt) => {
+          const input = evt.inputBuffer.getChannelData(0);
+          try {
+            recognizer.acceptWaveformFloat(input, audioCtx.sampleRate);
+          } catch(e) {
+            console.error("Error in acceptWaveformFloat (script processor):", e);
+          }
+        };
+        workletNode = sp;
+      }
+
+      listening = true;
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+      statusEl.textContent = 'Listening...';
+    } catch(err) {
+      console.error("Error during audio setup:", err);
+      statusEl.textContent = "Error: audio init failed";
+    }
+  }
+
+  function stopListening() {
+    if (!listening) return;
+    listening = false;
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+    statusEl.textContent = 'Stopped';
+
+    if (workletNode && workletNode.disconnect) workletNode.disconnect();
+    if (micStream) micStream.getTracks().forEach(t => t.stop());
+    if (audioCtx) audioCtx.close();
+
+    if (recognizer) {
+      try { recognizer.remove(); } catch(e) { }
+    }
+    if (model) {
+      try { model.terminate(); } catch(e) { }
+    }
+
+    recognizer = null; model = null; audioCtx = null; micStream = null; workletNode = null;
+  }
+
+  startBtn.addEventListener('click', startListening);
+  stopBtn.addEventListener('click', stopListening);
+
+})();
+</script>
+</body>
+</html>
